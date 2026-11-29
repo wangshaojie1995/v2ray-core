@@ -2,30 +2,46 @@ package httpupgrade
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"net/http"
 	"strings"
 
 	"github.com/v2fly/v2ray-core/v5/common"
 	"github.com/v2fly/v2ray-core/v5/common/net"
+	http_proto "github.com/v2fly/v2ray-core/v5/common/protocol/http"
 	"github.com/v2fly/v2ray-core/v5/transport/internet"
 	"github.com/v2fly/v2ray-core/v5/transport/internet/transportcommon"
 )
 
 type server struct {
-	addConn        internet.ConnHandler
-	innnerListener net.Listener
+	config *Config
+
+	addConn       internet.ConnHandler
+	innerListener net.Listener
 }
 
 func (s *server) Close() error {
-	return s.innnerListener.Close()
+	return s.innerListener.Close()
 }
 
 func (s *server) Addr() net.Addr {
 	return nil
 }
 
-func (s *server) Handle(conn net.Conn) (internet.Connection, error) {
+func (s *server) Handle(conn net.Conn) {
+	upgradedConn, err := s.upgrade(conn)
+	if err != nil {
+		conn.Close()
+		newError("failed to handle request").Base(err).WriteToLog()
+		return
+	}
+	s.addConn(upgradedConn)
+}
+
+// upgrade execute a fake websocket upgrade process and return the available connection
+func (s *server) upgrade(conn net.Conn) (internet.Connection, error) {
 	connReader := bufio.NewReader(conn)
 	req, err := http.ReadRequest(connReader)
 	if err != nil {
@@ -52,34 +68,49 @@ func (s *server) Handle(conn net.Conn) (internet.Connection, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	return internet.Connection(conn), nil
+	forwardedAddrs := http_proto.ParseXForwardedFor(req.Header)
+	remoteAddr := conn.RemoteAddr()
+	if s.config.ParseXForwardedFor && len(forwardedAddrs) > 0 && forwardedAddrs[0].Family().IsIP() {
+		remoteAddr = &net.TCPAddr{
+			IP:   forwardedAddrs[0].IP(),
+			Port: int(0),
+		}
+	}
+	if s.config.MaxEarlyData != 0 {
+		if s.config.EarlyDataHeaderName == "" {
+			return nil, newError("EarlyDataHeaderName is not set")
+		}
+		earlyData := req.Header.Get(s.config.EarlyDataHeaderName)
+		if earlyData != "" {
+			earlyDataBytes, err := base64.URLEncoding.DecodeString(earlyData)
+			if err != nil {
+				return nil, err
+			}
+			return newConnectionWithPendingRead(conn, remoteAddr, bytes.NewReader(earlyDataBytes)), nil
+		}
+	}
+	return newConnectionWithRemoteAddr(conn, remoteAddr), nil
 }
 
 func (s *server) keepAccepting() {
 	for {
-		conn, err := s.innnerListener.Accept()
+		conn, err := s.innerListener.Accept()
 		if err != nil {
 			return
 		}
-		handledConn, err := s.Handle(conn)
-		if err != nil {
-			newError("failed to handle request").Base(err).WriteToLog()
-			continue
-		}
-		s.addConn(handledConn)
+		go s.Handle(conn)
 	}
 }
 
 func listenHTTPUpgrade(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {
 	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
-	_ = transportConfiguration
-	serverInstance := &server{addConn: addConn}
+	serverInstance := &server{config: transportConfiguration, addConn: addConn}
 
 	listener, err := transportcommon.ListenWithSecuritySettings(ctx, address, port, streamSettings)
 	if err != nil {
 		return nil, newError("failed to listen on ", address, ":", port).Base(err)
 	}
-	serverInstance.innnerListener = listener
+	serverInstance.innerListener = listener
 	go serverInstance.keepAccepting()
 	return serverInstance, nil
 }

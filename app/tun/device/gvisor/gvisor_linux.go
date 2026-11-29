@@ -6,15 +6,16 @@ package gvisor
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 
 	"github.com/v2fly/v2ray-core/v5/app/tun/device"
 
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
-	"gvisor.dev/gvisor/pkg/tcpip/link/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip/link/tun"
 )
 
@@ -27,30 +28,59 @@ type GvisorTUN struct {
 
 	options device.Options
 
-	fd  int
-	mtu uint32 // real MTU
+	closeAccess sync.Mutex
+	fd          int
+	mtu         uint32 // real MTU
 }
 
 func New(options device.Options) (device.Device, error) {
-	t := &GvisorTUN{options: options}
+	t := &GvisorTUN{options: options, fd: -1}
+
+	fd := -1
+	preopened := options.PreopenedFDSet
+	if preopened {
+		if options.PreopenedFD < 0 {
+			return nil, newError("invalid preopened tun file descriptor").AtError()
+		}
+		fd = options.PreopenedFD
+	}
 
 	if len(options.Name) > unix.IFNAMSIZ {
+		if preopened {
+			_ = unix.Close(fd)
+		}
 		return nil, newError("name too long").AtError()
 	}
 
-	fd, err := tun.Open(options.Name)
-	if err != nil {
-		return nil, newError("failed to open tun device").Base(err).AtError()
+	if preopened {
+		if err := unix.SetNonblock(fd, true); err != nil {
+			_ = unix.Close(fd)
+			return nil, newError("failed to set tun device non-blocking").Base(err).AtError()
+		}
+	} else {
+		var err error
+		fd, err = tun.Open(options.Name)
+		if err != nil {
+			return nil, newError("failed to open tun device").Base(err).AtError()
+		}
+
+		if options.MTU > 0 {
+			_ = setMTU(options.Name, int(options.MTU))
+		}
 	}
 	t.fd = fd
 
-	if options.MTU > 0 {
-		setMTU(options.Name, int(options.MTU))
+	mtu := options.MTU
+	if !preopened {
+		var err error
+		mtu, err = rawfile.GetMTU(options.Name)
+		if err != nil {
+			_ = unix.Close(fd)
+			return nil, newError("failed to get mtu").Base(err).AtError()
+		}
 	}
-
-	mtu, err := rawfile.GetMTU(options.Name)
-	if err != nil {
-		return nil, newError("failed to get mtu").Base(err).AtError()
+	if mtu == 0 {
+		mtu = 1500
 	}
 	t.mtu = mtu
 
@@ -66,6 +96,7 @@ func New(options device.Options) (device.Device, error) {
 		MaxSyscallHeaderBytes: 0x00,
 	})
 	if err != nil {
+		_ = unix.Close(fd)
 		return nil, newError("failed to create link endpoint").Base(err).AtError()
 	}
 	t.LinkEndpoint = linkEndpoint
@@ -73,8 +104,13 @@ func New(options device.Options) (device.Device, error) {
 	return t, nil
 }
 
-func (t *GvisorTUN) Close() error {
-	return unix.Close(t.fd)
+func (t *GvisorTUN) Close() {
+	t.closeAccess.Lock()
+	defer t.closeAccess.Unlock()
+	if t.fd >= 0 {
+		_ = unix.Close(t.fd)
+		t.fd = -1
+	}
 }
 
 // Modified from golang.zx2c4.com/wireguard/tun/tun_linux.go
@@ -89,7 +125,7 @@ func setMTU(name string, n int) error {
 		return err
 	}
 
-	defer unix.Close(fd)
+	defer func() { _ = unix.Close(fd) }()
 
 	// do ioctl call
 	var ifr [ifReqSize]byte

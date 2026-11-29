@@ -14,17 +14,19 @@ on:
       - "**/*.go"
       - "go.mod"
       - "go.sum"
-      - ".github/workflows/*.yml"
+      - ".github/workflows/release.yml"
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - "**/*.go"
       - "go.mod"
       - "go.sum"
-      - ".github/workflows/*.yml"
+      - ".github/workflows/release.yml"
 
 jobs:
   build:
+    # Run on push/PR and on prereleased; skip on released to avoid overwriting prerelease zips.
+    if: github.event_name != 'release' || github.event.release.prerelease == true
     strategy:
       matrix:
         # Include amd64 on all platforms.
@@ -36,6 +38,8 @@ jobs:
             goos: dragonfly
           - goarch: 386
             goos: darwin
+          - goarch: amd64
+            goos: linux
         include:
           # BEGIN Linux ARM 5 6 7
           - goos: linux
@@ -49,9 +53,9 @@ jobs:
             goarm: 5
           # END Linux ARM 5 6 7
           # BEGIN Windows ARM 7
-          - goos: windows
-            goarch: arm
-            goarm: 7
+#          - goos: windows
+#            goarch: arm
+#            goarm: 7
           # END Windows ARM 7
           # BEGIN FreeBSD ARM 6 7
           - goos: freebsd
@@ -95,6 +99,15 @@ jobs:
             goarch: mipsle
           - goos: linux
             goarch: mips
+          - goos: linux
+            goarch: arm64
+            pie: pie
+          - goos: linux
+            goarch: amd64
+            pie: pie
+          - goos: linux
+            goarch: amd64
+            pie:
           # END MIPS
           # END Other architectures
       fail-fast: false
@@ -104,26 +117,28 @@ jobs:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
       GOARM: ${{ matrix.goarm }}
+      PIE_ENABLED: ${{ matrix.pie }}
       CGO_ENABLED: 0
 
     steps:
       - name: Checkout codebase
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Show workflow information
         id: get_filename
         run: |
-          export _NAME=$(jq ".[\"$GOOS-$GOARCH$GOARM\"].friendlyName" -r < release/friendly-filenames.json)
+          export _NAME=$(jq ".[\"$GOOS-$GOARCH$GOARM$PIE_ENABLED\"].friendlyName" -r < release/friendly-filenames.json)
           echo "GOOS: $GOOS, GOARCH: $GOARCH, GOARM: $GOARM, RELEASE_NAME: $_NAME"
           echo "ASSET_NAME=$_NAME" >> $GITHUB_OUTPUT
           echo "ASSET_NAME=$_NAME" >> $GITHUB_ENV
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
-          go-version: ^1.21
+          go-version-file: ./go.mod
+          cache-dependency-path: ./go.sum
 
       - name: Get project dependencies
         run: go mod download
@@ -133,15 +148,16 @@ jobs:
           mkdir -p build_assets
           EXTRA_ARG=""
           case "$GOOS-$GOARCH" in
-            "linux-386")
-              ;&
             "linux-amd64")
               ;&
             "linux-arm64")
-              EXTRA_ARG=EXTRA_ARG+"-buildmode=pie"
+            if [ ! -z $PIE_ENABLED ]
+            then
+              EXTRA_ARG=$EXTRA_ARG" -buildmode=pie"
+            fi
               ;;
           esac
-          go build -v -o build_assets/v2ray -trimpath -ldflags "-s -w -buildid=" ./main
+          go build $EXTRA_ARG -v -o build_assets/v2ray -trimpath -ldflags "-s -w -buildid=" ./main
 
       - name: Rename Windows V2Ray
         if: matrix.goos == 'windows'
@@ -175,7 +191,7 @@ jobs:
           openssl dgst -sha512 $FILE | sed 's/([^)]*)//g' >>$DGST
 
       - name: Upload ZIP file to Artifacts
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v7
         with:
           name: v2ray-${{ steps.get_filename.outputs.ASSET_NAME }}.zip
           path: v2ray-${{ steps.get_filename.outputs.ASSET_NAME }}.zip
@@ -191,20 +207,23 @@ jobs:
           overwrite: true
 
   signature:
+    # Same as `build`: only on push/PR and prereleased, skip on released.
+    if: github.event_name != 'release' || github.event.release.prerelease == true
     runs-on: ubuntu-latest
     needs: build
     steps:
       - name: Checkout codebase
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v7
         with:
-          go-version: ^1.21
+          go-version-file: ./go.mod
+          cache-dependency-path: ./go.sum
 
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v8
         with:
           path: build_artifacts
 
@@ -239,17 +258,17 @@ jobs:
           openssl dgst -sha256 $FILE | sed 's/([^)]*)//g' >>$DGST
           openssl dgst -sha512 $FILE | sed 's/([^)]*)//g' >>$DGST
 
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v7
         with:
           name: Release.unsigned
           path: build_artifacts/Release.unsigned
 
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v7
         with:
           name: Release.unsigned.dgst
           path: build_artifacts/Release.unsigned.dgst
 
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v7
         with:
           name: v2ray-extra.zip
           path: build_artifacts/v2ray-extra.zip
@@ -273,8 +292,11 @@ jobs:
           file: build_artifacts/v2ray-extra.zip
           tag: ${{ github.ref }}
           overwrite: true
+
   buildContainer:
-    if: github.event_name == 'release'
+    # Run on both prereleased and released (released adds `latest`/major-version tags).
+    # The extra clauses keep it running even though `signature` is skipped on released.
+    if: ${{ !cancelled() && github.event_name == 'release' && needs.signature.result != 'failure' }}
     needs: signature
     name: Build And Push image
     runs-on: ubuntu-latest
@@ -297,10 +319,10 @@ jobs:
         arm64-v8a:arm64
         arm64-v8a:arm64/v8
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
 
       - name: Log in to ghcr.io
-        uses: redhat-actions/podman-login@v1
+        uses: redhat-actions/podman-login@v2
         with:
           username: ${{ env.REGISTRY_USER }}
           password: ${{ env.REGISTRY_PASSWORD }}
@@ -351,7 +373,7 @@ jobs:
           echo tags=$tags >> $GITHUB_OUTPUT
 
       - name: Push To ghcr.io
-        uses: redhat-actions/push-to-registry@v2
+        uses: redhat-actions/push-to-registry@v3
         with:
           image: ${{ steps.build-image.outputs.image }}
           tags: ${{ steps.build-image.outputs.tags }}
